@@ -60,4 +60,49 @@ Tested together with:
 You only need this if you want to build `WheelMouseHD.asi` yourself instead of using the release.
 
 1. Click the green **Code** button on this page, then **Download ZIP**, and unzip it.
-2. Install [Visual Studio Community](https://visualstudio.microsoft.com/vs/community/)
+2. Install [Visual Studio Community](https://visualstudio.microsoft.com/vs/community/) (free) and tick the
+   **Desktop development with C++** workload in the installer.
+3. Double-click `build_wheelmousehd.bat`. It finds Visual Studio and builds the 32-bit `WheelMouseHD.asi` in the same folder.
+
+Your build will not have the same SHA-256 as the release file (builds embed small details such as a timestamp),
+but it is built from the same source.
+
+## What it does (for anyone who wants to check)
+
+- At start-up it searches the game's code in memory for a few known byte patterns, instead of using fixed addresses. If a
+  pattern it needs is missing or found more than once, it does nothing.
+- If everything matches, it hooks one game function (`UObject::ProcessEvent`). It uses it to find the game's player
+  controller and HUD, and to run the game's own wheel commands (`OpenAbilityMenu`, `OpenWeaponMenu`, `CloseAbilityMenu`,
+  `CloseWeaponMenu`).
+- The wheels only open where the game would let a controller open them, so not in menus or while searching a container.
+- It reads the wheel keys with `GetAsyncKeyState`, only while the game is in front.
+- A low-level mouse hook adds up mouse movement, and that is used only while a wheel is open.
+- While a wheel is open it writes the direction of the mouse pointer into the game's stick values, so the wheel highlights the slice.
+- No keys or mouse movements are recorded, saved or sent anywhere.
+- It never touches the network, the registry or any file other than its own ini and `WheelMouseHD.log`. The log is only
+  written if you turn `Log` on, or if a problem stops the mod from working.
+
+## Credits
+
+- Code written by Claude, directed/tested by a human
+- Thanks to ThirteenAG for Ultimate ASI Loader
+
+## Antivirus
+
+A couple of heuristic scanners flag the `.asi` on VirusTotal
+([scan of the 1.0.0 release](https://www.virustotal.com/gui/file/e01d20d6a55ab83fa600930f38a86fe856b46c8eef1d8d3bc74347e7d59e92d3)).
+This is expected for this kind of plugin: it hooks the game, patches code in memory, reads keys and has a mouse hook, which
+is also how some malware behaves. The full source is in this repository so you can read it or build the file yourself.
+
+SHA-256 of `WheelMouseHD.asi` 1.0.0:
+
+```
+e01d20d6a55ab83fa600930f38a86fe856b46c8eef1d8d3bc74347e7d59e92d3
+```
+
+## Licence
+
+MIT, see `LICENSE`.
+
+BioShock is a trademark of its owners. This project is not affiliated with or endorsed by them, and contains no game
+files or game code.
