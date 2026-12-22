@@ -12,7 +12,7 @@ Does not replace any game files. It works by running the game's own wheel comman
 Playing the original 2010 version? Use [WheelMouse](https://github.com/ChazzBazz/BioShock-2-Plasmid-Weapon-Wheels) instead.
 The two are not interchangeable.
 
-##Code written by Claude, directed/tested by a human##
+**Code written by Claude, directed/tested by a human**
 
 ## Requirements
 
