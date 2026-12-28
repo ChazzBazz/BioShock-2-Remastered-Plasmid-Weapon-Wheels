@@ -11,6 +11,9 @@
 //     Release the key       -> we run CloseAbilityMenu / CloseWeaponMenu (the highlighted slice is chosen).
 //   * InjectBioAmmoKey: one press = one "InjectBioAmmo" command.
 //   * The wheels only open where the game itself would let a controller open them (not in menus, at stations and so on).
+//   * PC prompts: the lines next to an open wheel get the icon of the key that is really bound (read from the game's own active key
+//     bindings). Only the text of three HUD text fields is changed, in memory. If this part does not fit, only the prompts are switched off.
+//   * While the game's fade-in after a load is on top of the HUD, the game ignores its own open command. The mod then calls the HUD directly.
 //   If anything does not match or throws, the mod switches itself off and the game runs as if it were not installed.
 //
 // Build: build_wheelmousehd.bat (32-bit, Visual Studio). Settings: WheelMouseHD.ini next to the .asi (re-read every time a wheel opens).
@@ -23,7 +26,7 @@
 #include <stdarg.h>
 #include <math.h>
 
-#define WHEELMOUSE_VERSION "1.0.0"
+#define WHEELMOUSE_VERSION "1.1.0"
 
 typedef unsigned int u32;
 
@@ -51,7 +54,7 @@ static u32   g_names = 0, g_objs = 0;    // the name array and the object array 
 
 // learned from the game
 static void* g_pc = 0; static u32 g_hudOff = 0;        // ShockPlayerController, and where it keeps its HUD
-static void* g_hud = 0; static void* g_notHud = 0;     // ShockHUD (its PostRender drives the tick)
+static void* g_hud = 0; static void* g_notHud = 0; static u32 g_notHudClass = 0;     // ShockHUD (its PostRender drives the tick)
 static double g_learnAt = 0.0;
 static u32   g_offX = 0, g_offY = 0;                   // xRadialRight / yRadialRight inside the PlayerController
 static double g_lastStickCmd = -1e9;                   // when the game itself last sent a stick command (a real controller)
@@ -60,6 +63,26 @@ static void* g_velFn = 0; static volatile LONG g_tickN = 0;          // a per-fr
 static double g_postAt = -1e9;                         // last PostRender
 static int   g_nPost = 0, g_nBackup = 0, g_nDirect = 0, g_nPad = 0;  // per wheel, for the log
 static float g_maxPtr = 0.0f;
+
+// the stack of Flash movies that are playing: the game's own open / close commands only work while the HUD is the last one
+static u32   g_gui = 0, g_offPlaying = 0;
+
+// PC prompts
+static int   g_prOn = 1, g_prX = 0, g_prY = 0;         // settings
+static volatile LONG g_prDead = 1;                     // 1 = this part is off (not found, or it failed); the wheels do not depend on it
+static DWORD g_trCall = 0;                             // trampoline = the original "run a queued HUD call" function
+static DWORD g_queueCall = 0;                          // the game's own "queue a call to a movie" function
+static u32   g_vtSprite = 0, g_vtText = 0;             // which Flash objects are sprites / text fields
+static u32   g_padVar = 0;                             // where the game keeps the object that knows whether controller mode is on
+static u32   g_offBinds = 0;                           // where the Input object keeps the active set of key binds
+static CRITICAL_SECTION g_pcs;
+enum { P_HEALTH = 0, P_EVE, P_ABILITY, P_WEAPON, P_COUNT };
+static const char* P_VAR[P_COUNT] = { "RadialUseHealthText", "RadialUseEveText", "SelectAbilityText", "SelectWeaponText" };
+static char  g_prIcon[P_COUNT][64];                    // what goes in front of the text
+static int   g_prMode[P_COUNT];                        // 0 = leave the game's text alone, 1 = icon + text, 2 = hide the line
+static char  g_prText[P_COUNT][200];                   // the game's own text (in the player's language), remembered the first time it is seen
+static volatile LONG g_prHits = 0;                     // text fields handled for this wheel, for the log
+static int    g_prBuilt = 0; static double g_prNext = 0.0;
 
 // virtual stick
 static volatile int   g_ovActive = 0; static volatile float g_ovX = 0.0f, g_ovY = 0.0f;
@@ -79,7 +102,9 @@ static const float g_defl = 1.0f;          // stick strength once past the dead 
 static int    g_state = 0;               // 0 = idle, 1 = plasmid wheel open (by us), 2 = weapon wheel open (by us)
 static double g_tOpen = 0.0, g_lastTick = 0.0;
 static bool   g_wasA = false, g_wasW = false;
-static int    g_pend = 0; static double g_pendAt = 0.0;     // HoldDelayMs: wheel requested, waiting for the key to have been held long enough
+static int    g_pend = 0; static double g_pendAt = 0.0;     // wheel requested by a held key: waiting for HoldDelayMs, or until the game allows it
+static char   g_waitWhy[128] = "";                          // why it is waiting (log only)
+static int    g_seenOpen = 0, g_tries = 0; static double g_retryAt = 0.0;     // has the game really opened the wheel?
 static float  g_mvx = 0.0f, g_mvy = 0.0f, g_bkAng = 0.0f; static int g_bkHave = 0;
 static int    g_inTick = 0;
 static bool   g_ibWas = false; static LONG g_ibLastN = 0; static double g_ibRunAt = 0.0;
@@ -215,12 +240,44 @@ static bool WheelAllowed(int wheel, char* ctx, int n)
     return true;
 }
 
+// ------------------------------------------------------------------ the movies that are playing
+static u32 MovieCount(u32* data)
+{
+    *data = 0;
+    if (!g_gui || !g_offPlaying) return 0;
+    u32 n = At(g_gui, g_offPlaying + 4);
+    *data = At(g_gui, g_offPlaying);
+    return (*data && n > 0 && n <= 64) ? n : 0;
+}
+static int TopMovie(char* out, int n)                     // 0 = unknown
+{
+    u32 d, c = MovieCount(&d);
+    out[0] = 0;
+    return c ? NameOf(At(d, (c - 1) * 4), out, n) : 0;
+}
+static u32 HudMovie()
+{
+    u32 d, c = MovieCount(&d);
+    for (u32 i = 0; i < c; i++) { u32 m = At(d, i * 4); if (Named(m, "HUD")) return m; }
+    return 0;
+}
+static void MovieStack(char* out, int n)
+{
+    u32 d, c = MovieCount(&d);
+    out[0] = 0;
+    if (!c) { _snprintf(out, n - 1, "(not readable)"); out[n - 1] = 0; return; }
+    for (u32 i = 0; i < c; i++) {
+        char nm[96]; NameOf(At(d, i * 4), nm, sizeof(nm));
+        if (strlen(out) + strlen(nm) + 4 < (size_t)n) { if (i) strcat(out, " > "); strcat(out, nm); }
+    }
+}
+
 // after a load: find the PlayerController that uses this HUD, the stick variables, and the input object
 static bool Learn()
 {
     u32 arr = At(g_objs, 0), num = At(g_objs, 4), hud = U(g_hud);
     if (!arr || !num || num > 4000000) return false;
-    void* pc = 0; u32 hudOff = 0, ox = 0, oy = 0, inp = 0;
+    void* pc = 0; u32 hudOff = 0, ox = 0, oy = 0, inp = 0, gui = 0, op = 0;
     for (u32 i = 0; i < num; i++) {
         u32 o = At(arr, i * 4); if (!o) continue;
         char c[64]; if (!NameOf(At(o, O_CLASS), c, sizeof(c))) continue;
@@ -230,16 +287,22 @@ static bool Learn()
             if ((!ox || !oy) && Named(At(o, O_OUTER), "PlayerController")) {
                 if (Named(o, "xRadialRight")) ox = At(o, P_OFFSET); else if (Named(o, "yRadialRight")) oy = At(o, P_OFFSET);
             }
-        } else if (!strcmp(c, "Input")) inp = o;
+        } else if (!strcmp(c, "ArrayProperty")) {
+            if (!op && Named(o, "PlayingMovies") && Named(At(o, O_OUTER), "FlashGUIController")) op = At(o, P_OFFSET);
+        } else if (strstr(c, "FlashGUIController")) gui = o;
+        else if (!strcmp(c, "Input")) inp = o;
     }
     if (!pc || !ox || !oy || ox > 0x4000 || oy > 0x4000) {
         Log("not ready: PlayerController %p, stick variables +0x%x / +0x%x", pc, ox, oy);
         return false;
     }
     g_offX = ox; g_offY = oy; g_hudOff = hudOff; g_pc = pc; g_input = inp;
+    g_gui = gui; g_offPlaying = (op && op < 0x4000) ? op : 0;
     Log("learned: PlayerController %p (HUD at +0x%x), xRadialRight +0x%x, yRadialRight +0x%x", pc, hudOff, ox, oy);
     char ctx[96]; int known = ActiveContext(ctx, sizeof(ctx));
     Log("input object %08x, active input context: %s%s", inp, ctx, known ? "" : " (not readable: the wheels will not be blocked in menus)");
+    char ms[256]; MovieStack(ms, sizeof(ms));
+    Log("movie list: object %08x, +0x%x, playing now: %s", g_gui, g_offPlaying, ms);
     return true;
 }
 static bool PcValid() { return g_pc && g_hud && At(U(g_pc), g_hudOff) == U(g_hud); }
@@ -369,6 +432,11 @@ static void LoadConfig(bool first)
     g_ptrR  = IniFloat("Advanced", "PointerRadius", "1.25");
     g_bkDeg = IniFloat("Advanced", "Backlash", "4");
     g_ibKey = IniKey("Keys", "InjectBioAmmoKey", "NONE");
+    g_prOn = GetPrivateProfileIntA("Prompts", "KeyPrompts", 1, g_ini);
+    g_prX = (int)GetPrivateProfileIntA("Advanced", "IconX", 0, g_ini);
+    g_prY = (int)GetPrivateProfileIntA("Advanced", "IconY", 0, g_ini);
+    if (g_prX < -99) g_prX = -99; if (g_prX > 99) g_prX = 99;
+    if (g_prY < -99) g_prY = -99; if (g_prY > 99) g_prY = 99;
     if (g_sens < 0.0001f) g_sens = 0.0001f; if (g_sens > 0.1f) g_sens = 0.1f;
     if (g_mDead < 0.0f) g_mDead = 0.0f; if (g_mDead > 0.95f) g_mDead = 0.95f;
     if (g_ptrR < 0.5f) g_ptrR = 0.5f; if (g_ptrR > 4.0f) g_ptrR = 4.0f;
@@ -377,6 +445,209 @@ static void LoadConfig(bool first)
     if (g_holdDelay < 0) g_holdDelay = 0; if (g_holdDelay > 1000) g_holdDelay = 1000;
     if (first) Log("settings: plasmid key 0x%02x, weapon key 0x%02x, inject key 0x%02x, steerDelay %d ms, holdDelay %d ms, sensitivity %.4f, deadzone %.2f",
                    g_keyA, g_keyW, g_ibKey, g_steerDelay, g_holdDelay, g_sens, g_mDead);
+}
+
+// ------------------------------------------------------------------ PC prompts, part 1 (game thread): which key does what
+static bool IsPadIndex(int k) { return (k >= 0x98 && k <= 0x9F) || (k >= 0xA4 && k <= 0xB7); }     // the game's own controller entries
+
+// the key bound to a command in the set of binds that is active right now (a wheel is open, so: what really works in the wheel). 0 = none
+static int KeyFor(const char* cmd)
+{
+    if (!g_input || !g_offBinds) return 0;
+    u32 ctx = At(g_input, g_offBinds); if (!ctx) return 0;
+    int found = 0;
+    __try {
+        for (int k = 1; k < 255 && !found; k++) {
+            if (IsPadIndex(k)) continue;
+            const u32* s = (const u32*)(ctx + 0x40 + (u32)k * 12);
+            const WCHAR* w = (const WCHAR*)(size_t)s[0];
+            if (!w || s[1] < 2 || s[1] > 2048) continue;
+            // a bind can hold several commands: "A | B | onRelease C"
+            while (*w && !found) {
+                while (*w == ' ' || *w == '|') w++;
+                int i = 0;
+                while (cmd[i] && ((w[i] | 32) == (WCHAR)(cmd[i] | 32))) i++;
+                if (!cmd[i] && (w[i] == 0 || w[i] == ' ' || w[i] == '|')) found = k;
+                while (*w && *w != '|') w++;
+            }
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) { found = 0; }
+    return found;
+}
+
+// key code -> the game's own key picture. Codes are normal Windows key codes; the mouse wheel is 0xEC / 0xED and mouse 4-8 are 0xC1-0xC5 in this engine.
+static void IconFor(int vk, char* out, int n)
+{
+    static const struct { int vk; const char* icon; } T[] = {
+        { 0x01, "LeftMouse" }, { 0x02, "RightMouse" }, { 0x04, "MiddleMouse" }, { 0x05, "Mouse4" }, { 0x06, "Mouse5" }, { 0xC1, "Mouse4" }, { 0xC2, "Mouse5" },
+        { 0xEC, "MouseWheelUp" }, { 0xED, "MouseWheelDown" },
+        { 0x08, "Backspace" }, { 0x09, "Tab" }, { 0x0D, "Enter" }, { 0x10, "SHIFT" }, { 0xA0, "SHIFT" }, { 0xA1, "SHIFT" },
+        { 0x11, "CTRL" }, { 0xA2, "CTRL" }, { 0xA3, "CTRL" }, { 0x12, "ALT" }, { 0xA4, "ALT" }, { 0xA5, "ALT" },
+        { 0x14, "CapsLock" }, { 0x1B, "Escape" }, { 0x20, "SPACE" }, { 0x21, "PageUp" }, { 0x22, "PageDown" }, { 0x23, "End" }, { 0x24, "Home" },
+        { 0x25, "Left" }, { 0x26, "Up" }, { 0x27, "Right" }, { 0x28, "Down" }, { 0x2D, "Insert" }, { 0x2E, "Delete" },
+        { 0x6A, "NumPad_Star" }, { 0x6B, "NumPad_Plus" }, { 0x6D, "NumPad_Minus" }, { 0x6E, "NumPad_Period" }, { 0x6F, "NumPad_Slash" },
+        { 0x90, "NUMLOCK" }, { 0xBA, "Semicolon" }, { 0xBB, "Equals" }, { 0xBC, "Comma" }, { 0xBD, "Minus" }, { 0xBE, "Period" }, { 0xBF, "Slash" },
+        { 0xC0, "Tilde" }, { 0xDB, "LeftBracket" }, { 0xDC, "Backslash" }, { 0xDD, "RightBracket" }, { 0xDE, "SingleQuote" }, { 0, 0 } };
+    char nm[32]; nm[0] = 0;
+    if ((vk >= 'A' && vk <= 'Z') || (vk >= '0' && vk <= '9')) { nm[0] = (char)vk; nm[1] = 0; }
+    else if (vk >= 0x60 && vk <= 0x69) _snprintf(nm, sizeof(nm), "NUMPAD%d", vk - 0x60);
+    else if (vk >= 0x70 && vk <= 0x7B) _snprintf(nm, sizeof(nm), "F%d", vk - 0x6F);
+    else for (int i = 0; T[i].icon; i++) if (T[i].vk == vk) { strcpy(nm, T[i].icon); break; }
+    if (!nm[0]) { _snprintf(out, n - 1, vk >= 0xC3 && vk <= 0xC5 ? "[MOUSE %d]" : "[0x%02X]", vk >= 0xC3 && vk <= 0xC5 ? vk - 0xBD : vk); out[n - 1] = 0; return; }     // no picture for this key in the game
+    char pos[32]; pos[0] = 0;
+    if (g_prX) _snprintf(pos, sizeof(pos), " x=%d", g_prX);
+    if (g_prY) _snprintf(pos + strlen(pos), sizeof(pos) - strlen(pos), " y=%d", g_prY);
+    pos[sizeof(pos) - 1] = 0;
+    _snprintf(out, n - 1, "<img src=Key_%s%s>", nm, pos); out[n - 1] = 0;
+}
+
+static bool PadMode()                  // the game's own check for its controller setting
+{
+    if (!g_padVar) return false;
+    int r = 0;
+    __try {
+        u32 o = *(u32*)(*(u32*)g_padVar + 0x4C);
+        typedef int (__thiscall *Fn)(void*);
+        r = ((Fn)(*(u32**)o)[0x120 / 4])((void*)o);
+    } __except (EXCEPTION_EXECUTE_HANDLER) { r = 0; }
+    return r != 0;
+}
+
+static void BuildPrompts()
+{
+    char ic[P_COUNT][64]; int mode[P_COUNT]; memset(ic, 0, sizeof(ic)); memset(mode, 0, sizeof(mode));
+    bool pad = PadMode(); int kh = 0, ke = 0;
+    if (g_prOn && !pad) {
+        kh = KeyFor("ConsumeMedHypo");
+        ke = g_ibKey ? g_ibKey : KeyFor("InjectBioAmmo");
+        if (kh) IconFor(kh, ic[P_HEALTH], 64);
+        if (ke) IconFor(ke, ic[P_EVE], 64);
+        mode[P_HEALTH] = kh ? 1 : 2;                       // no key does this: the line would only confuse
+        mode[P_EVE]    = ke ? 1 : 2;
+        char pos[32]; pos[0] = 0;
+        if (g_prX) _snprintf(pos, sizeof(pos), " x=%d", g_prX);
+        if (g_prY) _snprintf(pos + strlen(pos), sizeof(pos) - strlen(pos), " y=%d", g_prY);
+        pos[sizeof(pos) - 1] = 0;
+        _snprintf(ic[P_ABILITY], 63, "<img src=Key_MouseBase%s>", pos);
+        strcpy(ic[P_WEAPON], ic[P_ABILITY]);
+        mode[P_ABILITY] = mode[P_WEAPON] = 1;
+    }
+    EnterCriticalSection(&g_pcs);
+    memcpy(g_prIcon, ic, sizeof(ic)); memcpy(g_prMode, mode, sizeof(mode));
+    LeaveCriticalSection(&g_pcs);
+    InterlockedExchange(&g_prHits, 0);
+    Log("prompts: on %d, controller mode %d, first aid key 0x%02x %s, EVE key 0x%02x %s", g_prOn, pad ? 1 : 0, kh, ic[P_HEALTH], ke, ic[P_EVE]);
+}
+
+// Ask the game to run a HUD call named "WheelMousePrompts" the way it runs all its HUD calls. Our hook catches it when its turn comes, so the
+// text is only touched where and when the game itself works on the HUD.
+static const char PROMPT_CALL[] = "WheelMousePrompts";
+static void QueuePrompts()
+{
+    if (g_prDead) return;
+    u32 hud = HudMovie(); if (!hud) return;
+    typedef void (__cdecl *Fn)(u32 movie, const char* method, const char* format, ...);
+    __try { ((Fn)(size_t)g_queueCall)(hud, PROMPT_CALL, ""); }
+    __except (EXCEPTION_EXECUTE_HANDLER) { g_prDead = 1; }
+    if (g_prDead) LogAlways("!! exception while queueing the prompts - the PC prompts are now off, the wheels still work");
+}
+
+// ------------------------------------------------------------------ PC prompts, part 2 (inside the HUD call): change the text fields
+// text in a Flash string object: short text is stored inside it, long text behind a pointer
+static const char* FlashStr(u32 s) { return (*(const BYTE*)s == 0xFF) ? *(const char**)(s + 12) : (const char*)(s + 1); }
+
+static bool IsPrompt(u32 field)
+{
+    const char* var = FlashStr(*(u32*)(field + 0x84) + 0x20);
+    for (int p = 0; p < P_COUNT; p++) if (!strcmp(var, P_VAR[p])) return true;
+    return false;
+}
+static void PromptText(u32 field)
+{
+    const char* var = FlashStr(*(u32*)(field + 0x84) + 0x20);
+    int p = 0;
+    while (p < P_COUNT && strcmp(var, P_VAR[p])) p++;
+    if (p == P_COUNT) return;
+    const char* cur = FlashStr(field + 0xBC);
+    if (cur[0] && cur[0] != '<' && cur[0] != '[' && strlen(cur) < sizeof(g_prText[0]) && strcmp(cur, g_prText[p])) strcpy(g_prText[p], cur);
+    if (!g_prText[p][0]) return;                            // never seen the game's own text: leave it alone
+    char want[300]; want[0] = 0;
+    if (g_prMode[p] == 0) strcpy(want, g_prText[p]);
+    else if (g_prMode[p] == 1) { _snprintf(want, sizeof(want) - 1, "%s %s", g_prIcon[p], g_prText[p]); want[sizeof(want) - 1] = 0; }
+    InterlockedIncrement(&g_prHits);
+    if (!strcmp(cur, want)) return;
+    typedef void (__thiscall *Fn)(void*, const char*);
+    ((Fn)(*(u32**)field)[0x124 / 4])((void*)field, want);   // the text field's own "set text"
+}
+static void WalkSprite(u32 sprite, int depth, int* budget)
+{
+    u32 field[8]; int nf = 0;                               // setting a text with a key icon adds the icon to this same list: read it fresh, change texts last
+    for (int i = 0; *budget > 0; i++) {
+        u32 list = *(u32*)(sprite + 0x8C); if (!list) return;
+        int n = *(int*)(list + 4); if (n > 4096 || i >= n) break;
+        u32 c = *(u32*)(*(u32*)list + (u32)i * 8 + 4); if (!c) continue;
+        (*budget)--;
+        u32 vt = *(u32*)c;
+        if (vt == g_vtText) { if (nf < 8 && IsPrompt(c)) field[nf++] = c; }
+        else if (vt == g_vtSprite && depth < 12) WalkSprite(c, depth + 1, budget);
+    }
+    for (int i = 0; i < nf; i++) PromptText(field[i]);
+}
+static void ApplyPrompts(u32 movie)
+{
+    EnterCriticalSection(&g_pcs);
+    __try {
+        u32 root = *(u32*)(movie + 0x128);
+        u32 sprite = root ? *(u32*)(root + 0x0C) : 0;
+        int budget = 20000;
+        if (sprite && *(u32*)sprite == g_vtSprite) WalkSprite(sprite, 0, &budget);
+    } __except (EXCEPTION_EXECUTE_HANDLER) { g_prDead = 1; }
+    LeaveCriticalSection(&g_pcs);
+    if (g_prDead) LogAlways("!! exception while changing the prompts - the PC prompts are now off, the wheels still work");
+}
+
+// every call the game makes to one of its movies comes through here. 1 = it was ours, do not pass it on
+static int __cdecl C_Call(void* movie, const u32* name)
+{
+    int ours = 0; char nm[48]; nm[0] = 0;
+    __try {
+        const WCHAR* w = (const WCHAR*)(size_t)name[0];
+        if (w && name[1] > 1) {
+            int i = 0;
+            while (i < 47 && w[i]) { nm[i] = (char)w[i]; i++; }
+            nm[i] = 0;
+            ours = !strcmp(nm, PROMPT_CALL);
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) { ours = 0; }
+    if (ours) { if (!g_prDead) ApplyPrompts(U(movie)); return 1; }
+    if (g_logOn) {
+        static volatile LONG nLog = 0;
+        if ((strstr(nm, "Quest") || strstr(nm, "RadialMenu") || !strcmp(nm, "OpenAbilityMenu") || !strcmp(nm, "OpenWeaponMenu"))
+            && InterlockedIncrement(&nLog) <= 400) Log("  HUD call: %s", nm);
+    }
+    return 0;
+}
+// After pushad(32)+pushfd(4) the first argument is at [esp+40].
+static __declspec(naked) void Hook_Call()
+{
+    __asm {
+        pushad
+        pushfd
+        mov  eax, [esp + 40]     // name of the method
+        push eax
+        push ecx                 // the movie
+        call C_Call
+        add  esp, 8
+        test eax, eax
+        jnz  ours
+        popfd
+        popad
+        jmp  dword ptr [g_trCall]
+    ours:
+        popfd
+        popad
+        ret  8
+    }
 }
 
 // ------------------------------------------------------------------ mouse (a low-level hook on its own thread; the game re-centring the cursor is ignored)
@@ -442,6 +713,32 @@ static void Steer(LONG mdx, LONG mdy)
     }
 }
 
+// ------------------------------------------------------------------ opening and closing
+// The game's own commands do nothing unless the HUD is the last movie in the list. After a load, "LevelFadeIn" (the fade from black, about
+// 2.5 seconds) lies on top of it, at the same time as the objective reminder. It takes no input, so then the HUD is called directly.
+static bool HudCovered(char* top, int n) { return TopMovie(top, n) && _stricmp(top, "HUD") != 0; }
+static bool OpenWheel(int wheel, int* found)
+{
+    char top[96]; bool direct = HudCovered(top, sizeof(top));
+    if (direct) Log("  \"%s\" is on top of the HUD: calling the HUD directly", top);
+    if (direct) return RunCmd(wheel == 1 ? L"CallHUDFunction OpenAbilityMenu" : L"CallHUDFunction OpenWeaponMenu", found);
+    return RunCmd(wheel == 1 ? L"OpenAbilityMenu" : L"OpenWeaponMenu", found);
+}
+static void CloseWheel(int wheel)
+{
+    char top[96]; bool direct = HudCovered(top, sizeof(top));
+    if (direct) Log("  \"%s\" is on top of the HUD: closing through the HUD directly", top);
+    if (direct) RunCmd(wheel == 1 ? L"CallHUDFunction LBReleased" : L"CallHUDFunction RBReleased", 0);
+    else RunCmd(wheel == 1 ? L"CloseAbilityMenu" : L"CloseWeaponMenu", 0);
+}
+static void Waiting(const char* why)          // log a reason once
+{
+    if (!strcmp(why, g_waitWhy)) return;
+    strncpy(g_waitWhy, why, sizeof(g_waitWhy) - 1); g_waitWhy[sizeof(g_waitWhy) - 1] = 0;
+    char ms[256]; MovieStack(ms, sizeof(ms));
+    Log("wheel key held, waiting: %s [movies: %s]", why, ms);
+}
+
 // ------------------------------------------------------------------ the tick (game thread, once per frame)
 static void Tick()
 {
@@ -474,29 +771,48 @@ static void Tick()
         if (fw && GetWindowRect(fw, &rc)) { g_cx = (rc.left + rc.right) / 2; g_cy = (rc.top + rc.bottom) / 2; }
     }
 
+    if (g_logOn) {                                       // log every change of the movie list and the input context
+        static char last[400] = ""; char ms[256], cx[96], both[400];
+        MovieStack(ms, sizeof(ms)); ActiveContext(cx, sizeof(cx));
+        _snprintf(both, sizeof(both) - 1, "movies: %s, input context: %s", ms, cx); both[sizeof(both) - 1] = 0;
+        if (strcmp(both, last)) { strcpy(last, both); Log("%s", both); }
+    }
+
     if (g_state == 0) {
-        int want = 0;
-        if (g_pend) {                                    // HoldDelayMs: waiting for the key to have been held long enough
-            bool held = (g_pend == 1) ? ka : kw;
-            if (!held) { g_pend = 0; return; }
-            if (now < g_pendAt) return;
-            want = g_pend; g_pend = 0;
-        } else {
-            want = edgeW ? 2 : (edgeA ? 1 : 0);
+        if (!g_pend) {
+            int want = edgeW ? 2 : (edgeA ? 1 : 0);
             if (!want) return;
-            if (g_holdDelay > 0) { g_pend = want; g_pendAt = now + (double)g_holdDelay; return; }
+            LoadConfig(false);                           // the ini is re-read every time a wheel opens
+            g_pend = want; g_pendAt = now + (double)g_holdDelay; g_waitWhy[0] = 0;
         }
-        LoadConfig(false);                               // the ini is re-read every time a wheel opens
-        if (!PcValid()) { Log("cannot open the wheel yet: no PlayerController"); return; }
-        char ctx[96];
-        if (!WheelAllowed(want, ctx, sizeof(ctx))) { Log("%s wheel not opened: the game does not allow it here (%s)", want == 1 ? "plasmid" : "weapon", ctx); return; }
+        // from here on the key counts as "wants the wheel" for as long as it is held
+        if (!((g_pend == 1) ? ka : kw)) { g_pend = 0; return; }
+        if (now < g_pendAt) return;                      // HoldDelayMs
+        int want = g_pend;
+        char ctx[96], why[128];
+        if (!WheelAllowed(want, ctx, sizeof(ctx))) {
+            _snprintf(why, sizeof(why) - 1, "the game does not allow it here (%s)", ctx); why[sizeof(why) - 1] = 0;
+            Waiting(why);
+            // in a menu: give up, the key has to be pressed again. Short moments without control: open as soon as they are over.
+            if (_stricmp(ctx, "NullInput") && _stricmp(ctx, "MovementOnly") && _strnicmp(ctx, "OnlyMedHypo", 11) &&
+                _stricmp(ctx, "EverythingExceptWeaponAndPlasmids")) g_pend = 0;
+            return;
+        }
+        char top[96];
+        if (HudCovered(top, sizeof(top)) && _stricmp(top, "LevelFadeIn")) {
+            _snprintf(why, sizeof(why) - 1, "\"%s\" is on top of the HUD", top); why[sizeof(why) - 1] = 0;
+            Waiting(why);
+            return;
+        }
+        g_pend = 0;
         g_mvx = 0.0f; g_mvy = 0.0f; g_bkHave = 0; g_ovActive = 0;
         int found = 0;
         g_nPost = g_nBackup = g_nDirect = g_nPad = 0; g_maxPtr = 0.0f;
-        bool opened = RunCmd(want == 1 ? L"OpenAbilityMenu" : L"OpenWeaponMenu", &found);
+        bool opened = OpenWheel(want, &found);
         if (opened && !found) { Log("the game does not know the open command"); return; }
         if (opened) {
             g_state = want; g_tOpen = now;
+            g_seenOpen = 0; g_tries = 1; g_retryAt = now + 250.0; g_prBuilt = 0; g_prNext = 0.0;
             Log("opened the %s wheel", want == 1 ? "plasmid" : "weapon");
         }
         return;
@@ -507,15 +823,33 @@ static void Tick()
     double t = now - g_tOpen;
 
     if (still) {
+        char ctx[96]; int known = ActiveContext(ctx, sizeof(ctx));
+        if (!g_seenOpen && known) {
+            if (!_strnicmp(ctx, "RadialActive", 12)) { g_seenOpen = 1; Log("  the game opened it after %.0f ms (try %d)", t, g_tries); }
+            else if (now >= g_retryAt && g_tries < 40) {       // the open command was ignored: ask again while the key is held (an open wheel ignores it)
+                char c2[96];
+                if (WheelAllowed(g_state, c2, sizeof(c2))) {
+                    char ms[256]; MovieStack(ms, sizeof(ms));
+                    g_tries++; g_retryAt = now + 250.0;
+                    Log("  not open yet, asking again [input context: %s, movies: %s]", ctx, ms);
+                    OpenWheel(g_state, 0);
+                }
+            }
+        }
+        if ((g_seenOpen || !known) && !g_prDead && now >= g_prNext) {   // the text fields only exist once the wheel is drawn, so repeat for a while
+            if (!g_prBuilt) { g_prBuilt = 1; BuildPrompts(); }
+            QueuePrompts();
+            g_prNext = now + (t < 1500.0 ? 30.0 : 500.0);
+        }
         if (t > g_steerDelay) Steer(mdx, mdy);
         return;
     }
 
     // key released: close (closing selects the highlighted slice), then centre the stick
-    RunCmd((g_state == 1) ? L"CloseAbilityMenu" : L"CloseWeaponMenu", 0);
+    CloseWheel(g_state);
     CentreSticks();
-    Log("closed the %s wheel after %.0f ms (frames %d, backup frames %d, our stick frames %d, controller stick calls %d, pointer reached %.2f)",
-        g_state == 1 ? "plasmid" : "weapon", t, g_nPost, g_nBackup, g_nDirect, g_nPad, (double)g_maxPtr);
+    Log("closed the %s wheel after %.0f ms (frames %d, backup frames %d, our stick frames %d, controller stick calls %d, pointer reached %.2f, prompt fields %ld)",
+        g_state == 1 ? "plasmid" : "weapon", t, g_nPost, g_nBackup, g_nDirect, g_nPad, (double)g_maxPtr, g_prHits);
     g_state = 0;
 }
 
@@ -531,9 +865,10 @@ static void OnFrame(void* self)
 {
     double now = NowMs();
     if (self != g_hud) {
-        if (self == g_notHud) return;
+        u32 cls = At(U(self), O_CLASS);                      // the address alone is not enough: after a load the new HUD can get the address of an old object
+        if (self == g_notHud && cls == g_notHudClass) return;
         char nm[96]; NameOf(At(U(self), O_CLASS), nm, sizeof(nm));
-        if (strncmp(nm, "ShockHUD", 8) != 0) { g_notHud = self; return; }
+        if (strncmp(nm, "ShockHUD", 8) != 0) { g_notHud = self; g_notHudClass = cls; return; }
         g_hud = self; g_pc = 0; g_learnAt = 0.0;
         Log("learned the HUD object %p", self);
     }
@@ -638,6 +973,52 @@ static u32 FindPattern(const char* what, u32 start, u32 size, const char* pat, b
     return hits == 1 ? hit : 0;
 }
 
+// find a Flash class by the type name the compiler left in the exe; returns the start of its function table
+static u32 FindClass(u32 base, IMAGE_NT_HEADERS* nt, const char* typeName)
+{
+    IMAGE_SECTION_HEADER* s = IMAGE_FIRST_SECTION(nt);
+    int len = (int)strlen(typeName) + 1;
+    u32 td = 0, col = 0, vt = 0;
+    __try {
+        for (int pass = 0; pass < 3; pass++)
+            for (int i = 1; i < nt->FileHeader.NumberOfSections; i++) {          // section 0 is code
+                if (memcmp(s[i].Name, ".rdata", 6) && memcmp(s[i].Name, ".data", 5)) continue;
+                u32 a = base + s[i].VirtualAddress, e = a + s[i].Misc.VirtualSize;
+                if (pass == 0) { for (; a + len <= e && !td; a += 4) if (*(const BYTE*)a == '.' && !memcmp((const void*)a, typeName, len)) td = a - 8; }
+                else if (pass == 1 && td) { for (a += 12; a + 4 <= e && !col; a += 4) if (*(u32*)a == td && !*(u32*)(a - 12) && !*(u32*)(a - 8)) col = a - 12; }
+                else if (pass == 2 && col) { for (; a + 8 <= e && !vt; a += 4) if (*(u32*)a == col) vt = a + 4; }
+            }
+    } __except (EXCEPTION_EXECUTE_HANDLER) { vt = 0; }
+    return vt;
+}
+static bool CodeIs(u32 fn, const BYTE* want, int n)          // follows jump stubs
+{
+    __try {
+        for (int i = 0; i < 8 && *(const BYTE*)fn == 0xE9; i++) fn = fn + 5 + *(int*)(fn + 1);
+        return memcmp((const void*)fn, want, n) == 0;
+    } __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+}
+static void SetupPrompts(u32 base, IMAGE_NT_HEADERS* nt, u32 start, u32 size)
+{
+    u32 q  = FindPattern("the HUD call queue", start, size, "55 8B EC 64 A1 00 00 00 00 6A FF 68 ?? ?? ?? ?? 50 64 89 25 00 00 00 00 81 EC 30 01 00 00 53 56 57 8B 7D 08 83 BF 28 01 00 00 00 0F 84", false);
+    u32 ex = FindPattern("the HUD call", start, size, "55 8B EC 64 A1 00 00 00 00 6A FF 68 ?? ?? ?? ?? 50 64 89 25 00 00 00 00 81 EC 10 01 00 00 53 56 8B 75 08 8B D9 83 7E 04 00 74 04 8B 06 EB 05", false);
+    u32 bi = FindPattern("the key binds", start, size, "8B 45 E4 8B 97 ?? ?? 00 00 8D 0C 40 8B 44 8A 44 85 C0", false);
+    u32 pa = FindPattern("the controller setting", start, size, "A1 ?? ?? ?? ?? C6 45 FC 01 8B 48 4C 8B 01 FF 90 20 01 00 00 85 C0 75", false);
+    g_vtSprite = FindClass(base, nt, ".?AUsprite_instance@gameswf@@");
+    g_vtText   = FindClass(base, nt, ".?AUedit_text_character@gameswf@@");
+    static const BYTE GETNAME[] = { 0x8B, 0x81, 0x84, 0x00, 0x00, 0x00, 0x80, 0x78, 0x20, 0xFF };
+    static const BYTE SETTEXT[] = { 0x55, 0x8B, 0xEC, 0x53, 0x8B, 0xD9, 0x80, 0xBB, 0xBC, 0x00, 0x00, 0x00, 0xFF };
+    bool code = g_vtText && CodeIs(At(g_vtText, 0x120), GETNAME, sizeof(GETNAME)) && CodeIs(At(g_vtText, 0x124), SETTEXT, sizeof(SETTEXT));
+    Log("prompts: queue %08x, call %08x, binds %08x, controller check %08x, sprite class %08x, text class %08x, text code %s", q, ex, bi, pa, g_vtSprite, g_vtText, code ? "ok" : "NOT as expected");
+    if (!q || !ex || !bi || !pa || !g_vtSprite || !code) {
+        LogAlways("WheelMouseHD %s: the PC prompts are off, this part of the game was not recognised. The wheels still work.", WHEELMOUSE_VERSION);
+        return;
+    }
+    g_queueCall = q; g_padVar = At(pa, 1); g_offBinds = At(bi, 5) + 0x40;
+    if (InstallAt(ex, 9, (DWORD)(size_t)Hook_Call, &g_trCall)) InterlockedExchange(&g_prDead, 0);
+    Log("prompts: binds at Input +0x%x, hook: %s", g_offBinds, g_prDead ? "FAILED" : "ok");
+}
+
 static DWORD WINAPI Worker(LPVOID)
 {
     LoadConfig(true);
@@ -665,6 +1046,7 @@ static DWORD WINAPI Worker(LPVOID)
     bool ok = InstallAt(pe, 9, (DWORD)(size_t)Hook_PE, &g_trPE);
     Log("hook: %s", ok ? "ok" : "FAILED");
     if (!ok) { LogAlways("WheelMouseHD %s: the hook could not be installed. The mod does nothing.", WHEELMOUSE_VERSION); return 0; }
+    SetupPrompts(base, nt, start, size);
     CreateThread(NULL, 0, MouseThread, NULL, 0, NULL);
     return 0;
 }
@@ -674,7 +1056,7 @@ BOOL APIENTRY DllMain(HMODULE mod, DWORD reason, LPVOID)
     if (reason == DLL_PROCESS_ATTACH) {
         g_self = mod;
         DisableThreadLibraryCalls(mod);
-        InitializeCriticalSection(&g_cs);
+        InitializeCriticalSection(&g_cs); InitializeCriticalSection(&g_pcs);
         QueryPerformanceFrequency(&g_qf); QueryPerformanceCounter(&g_q0);
         char path[MAX_PATH]; GetModuleFileNameA(mod, path, MAX_PATH); path[MAX_PATH - 1] = 0;
         strcpy(g_dir, path);

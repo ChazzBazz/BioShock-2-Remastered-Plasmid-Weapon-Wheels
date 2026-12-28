@@ -7,6 +7,8 @@ WheelMouseHD is an ASI plugin that lets you open either wheel with a key and pic
 - **Move the mouse** towards the slice you want.
 - **Release** the key to choose it.
 
+The prompts next to the open wheel show your own keys instead of blanks.
+
 Does not replace any game files. It works by running the game's own wheel commands usually reserved for a controller.
 
 Playing the original 2010 version? Use [WheelMouse](https://github.com/ChazzBazz/BioShock-2-Plasmid-Weapon-Wheels) instead.
@@ -46,8 +48,11 @@ wheel opens, so you can edit it while the game runs.
 | `HoldDelayMs` | 0 | Hold time before the wheel opens (so a quick tap does nothing) |
 | `InvertY` | 0 | 1 = push the mouse up to move the pointer down |
 | `InjectBioAmmoKey` | NONE | Optional: key that injects an EVE hypo |
+| `KeyPrompts` | 1 | Shows your own keys in the prompts next to an open wheel (0 = leave the game's prompts alone) |
 
 Pick wheel keys that are not already used for something in the game's controls, or unbind them there first.
+
+A few keys have no picture in the game, so their prompts show as text instead.
 
 ## Compatibility
 
@@ -73,9 +78,11 @@ but it is built from the same source.
 
 - At start-up it searches the game's code in memory for a few known byte patterns, instead of using fixed addresses. If a
   pattern it needs is missing or found more than once, it does nothing.
-- If everything matches, it hooks one game function (`UObject::ProcessEvent`). It uses it to find the game's player
+- If everything matches, it hooks one game function (`UObject::ProcessEvent`) for the wheels. It uses it to find the game's player
   controller and HUD, and to run the game's own wheel commands (`OpenAbilityMenu`, `OpenWeaponMenu`, `CloseAbilityMenu`,
   `CloseWeaponMenu`).
+- For the prompts, it looks up which keys you have bound in the game and changes the text next to the open wheel. This uses
+  one more hook with its own check: if that part of the game is not recognised, only the prompts are switched off.
 - The wheels only open where the game would let a controller open them, so not in menus or while searching a container.
 - It reads the wheel keys with `GetAsyncKeyState`, only while the game is in front.
 - A low-level mouse hook adds up mouse movement, and that is used only while a wheel is open.
@@ -91,15 +98,15 @@ but it is built from the same source.
 
 ## Antivirus
 
-A couple of heuristic scanners flag the `.asi` on VirusTotal
-([scan of the 1.0.0 release](https://www.virustotal.com/gui/file/e01d20d6a55ab83fa600930f38a86fe856b46c8eef1d8d3bc74347e7d59e92d3)).
+A few heuristic scanners flag the `.asi` on VirusTotal
+([scan of the 1.1.0 release](https://www.virustotal.com/gui/file/14e7626d8d70d6ca6efc19bc16811e607bbc3657c6fcbf69b37f69550834440f)).
 This is expected for this kind of plugin: it hooks the game, patches code in memory, reads keys and has a mouse hook, which
 is also how some malware behaves. The full source is in this repository so you can read it or build the file yourself.
 
-SHA-256 of `WheelMouseHD.asi` 1.0.0:
+SHA-256 of `WheelMouseHD.asi` 1.1.0:
 
 ```
-e01d20d6a55ab83fa600930f38a86fe856b46c8eef1d8d3bc74347e7d59e92d3
+14e7626d8d70d6ca6efc19bc16811e607bbc3657c6fcbf69b37f69550834440f
 ```
 
 ## Licence
